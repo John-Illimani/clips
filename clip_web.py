@@ -678,7 +678,7 @@ def build_html(backend_url: str) -> str:
           </div>
         </div>
 
-        <button id="btn" class="btn-submit" type="submit">Generar clips y mostrar a la derecha</button>
+        <button id="btn" class="btn-submit" type="submit">Generar clips</button>
         <div id="status" class="status">Listo para procesar.</div>
       </form>
 
