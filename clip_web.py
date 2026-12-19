@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -21,6 +22,57 @@ app.add_middleware(
 OUT_DIR = Path(tempfile.gettempdir()) / "illimani_clips_web"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 PUBLIC_BACKEND_URL = os.getenv("PUBLIC_BACKEND_URL", "").rstrip("/")
+
+MAX_VIDEO_BYTES = 60 * 1024 * 1024  # ~60 MB para pruebas de ~20s
+MAX_LOGO_BYTES = 5 * 1024 * 1024
+MAX_CLIP_SECONDS = 20.0
+MIN_CLIP_SECONDS = 5.0
+JOB_TTL_SECONDS = 900  # 15 min
+
+
+def cleanup_old_jobs(max_age_seconds: int = JOB_TTL_SECONDS) -> None:
+    now = time.time()
+    try:
+        for entry in OUT_DIR.iterdir():
+            if not entry.is_dir():
+                continue
+            try:
+                if now - entry.stat().st_mtime > max_age_seconds:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def save_upload_streaming(upload: UploadFile, dest: Path, max_bytes: int, label: str) -> int:
+    total = 0
+    chunk_size = 1024 * 1024
+    try:
+        with dest.open("wb") as out:
+            while True:
+                chunk = upload.file.read(chunk_size)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"{label} supera el límite permitido para Render ({max_bytes // (1024 * 1024)} MB).",
+                    )
+                out.write(chunk)
+    except HTTPException:
+        dest.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"No se pudo guardar {label}: {exc}") from exc
+    finally:
+        try:
+            upload.file.close()
+        except Exception:
+            pass
+    return total
 
 
 def find_font_file() -> str | None:
@@ -182,12 +234,24 @@ def render_single_clip(
     has_audio: bool,
     font_path: str | None,
 ) -> None:
-    w, h = (1920, 1080) if aspect == "16:9" else (1080, 1920)
+    # 720p en Render para reducir picos de RAM y tiempo de CPU
+    w, h = (1280, 720) if aspect == "16:9" else (720, 1280)
     src_w, src_h = src_size
     fg_x, fg_y, fg_w, fg_h = compute_fg_rect(src_w, src_h, w, h)
     font_opt = f":fontfile='{escape_ffmpeg_path(font_path)}'" if font_path else ""
 
-    cmd = ["ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{duration:.2f}", "-i", str(in_path)]
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-threads",
+        "2",
+        "-ss",
+        f"{start:.2f}",
+        "-t",
+        f"{duration:.2f}",
+        "-i",
+        str(in_path),
+    ]
     has_logo = bool(logo_path and logo_path.exists() and logo_path.stat().st_size > 0)
     if has_logo:
         cmd += ["-i", str(logo_path)]
@@ -200,7 +264,9 @@ def render_single_clip(
     else:
         base_chain = (
             f"[0:v]split=2[vbg][vfg];"
-            f"[vbg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=20:5,eq=brightness=-0.15[bg];"
+            f"[vbg]scale={w // 2}:{h // 2}:force_original_aspect_ratio=increase,"
+            f"crop={w // 2}:{h // 2},boxblur=8:2,eq=brightness=-0.15,"
+            f"scale={w}:{h}:flags=fast_bilinear[bg];"
             f"[vfg]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[vcur]"
         )
@@ -211,23 +277,24 @@ def render_single_clip(
     if title.strip():
         nxt = "vtitle"
         t_esc = escape_drawtext(title)
-        title_y = max(220, fg_y - 175) if h > w else 85
-        title_fs = 58 if h > w else 54
+        title_y = max(140, fg_y - 115) if h > w else 58
+        title_fs = 42 if h > w else 38
         filters.append(
             f"[{cur}]drawtext=text='{t_esc}'{font_opt}:x=(w-text_w)/2:y={title_y}:"
-            f"fontsize={title_fs}:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=16[{nxt}]"
+            f"fontsize={title_fs}:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=12[{nxt}]"
         )
         cur = nxt
 
     if has_logo:
         nxt = "vlogo"
         logo_src_w, logo_src_h = probe_media_size(logo_path)
-        logo_scale = min(1.0, logo_w / logo_src_w)
+        scaled_logo_w = max(80, min(logo_w, int(round(logo_w * (w / 1080)))))
+        logo_scale = min(1.0, scaled_logo_w / logo_src_w)
         lg_w = max(2, int(round(logo_src_w * logo_scale)))
         lg_h = max(2, int(round(logo_src_h * logo_scale)))
 
-        gap = 14
-        pad = 16
+        gap = 12
+        pad = 14
         top_y = max(pad, fg_y - lg_h - gap)
         bot_y = min(h - lg_h - pad, fg_y + fg_h + gap)
         left_x = max(pad, fg_x)
@@ -250,7 +317,7 @@ def render_single_clip(
     cmd += ["-filter_complex", ";".join(filters), "-map", f"[{cur}]"]
 
     if has_audio:
-        cmd += ["-map", "0:a?", "-c:a", "aac", "-b:a", "160k"]
+        cmd += ["-map", "0:a?", "-c:a", "aac", "-b:a", "128k"]
     else:
         cmd += ["-an"]
 
@@ -258,8 +325,14 @@ def render_single_clip(
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "ultrafast",
         "-crf",
+        "27",
+        "-maxrate",
+        "2500k",
+        "-bufsize",
+        "5000k",
+        "-r",
         "24",
         "-pix_fmt",
         "yuv420p",
@@ -270,7 +343,7 @@ def render_single_clip(
 
     env = os.environ.copy()
     env.setdefault("FONTCONFIG_FILE", "")
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
     if proc.returncode != 0 or not out_path.exists():
         raise HTTPException(status_code=500, detail=(proc.stderr or "Error con FFmpeg")[-800:])
 
@@ -282,7 +355,7 @@ def build_html(backend_url: str) -> str:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="backend-url" content="{backend_url}" />
-  <title>Illimani Clips Studio · 1 a 3 clips (30–40s)</title>
+  <title>Illimani Clips Studio · Modo Render (5–20s)</title>
   <style>
     :root {{
       --bg: #060811;
@@ -320,15 +393,6 @@ def build_html(backend_url: str) -> str:
     }}
     .brand h1 {{ margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }}
     .brand p {{ margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }}
-    .pill {{
-      padding: 7px 14px;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 700;
-      background: linear-gradient(90deg, rgba(34, 211, 238, 0.14), rgba(139, 92, 246, 0.2));
-      border: 1px solid rgba(148, 163, 184, 0.3);
-      color: #e2e8f0;
-    }}
     .workspace {{
       display: grid;
       grid-template-columns: minmax(0, 1fr);
@@ -484,9 +548,8 @@ def build_html(backend_url: str) -> str:
     <div class="topbar">
       <div class="brand">
         <h1>Illimani Clips Studio</h1>
-        <p>Videos menores a 2 min </p>
+        <p>Modo Render: videos de ~20s (máx. 60 MB) · clips de 5–20s en 720p</p>
       </div>
-     
     </div>
 
     <div id="workspace" class="workspace">
@@ -496,13 +559,13 @@ def build_html(backend_url: str) -> str:
           <div class="dropzone" data-input="videoInput">
             <input id="videoInput" type="file" name="video" accept="video/*" required />
             <div class="dz-title">Video base</div>
-            <div class="dz-sub">Arrastra MP4, MKV o MOV</div>
+            <div class="dz-sub">MP4, MKV o MOV (hasta 60 MB)</div>
             <div class="dz-file" data-for="videoInput"></div>
           </div>
           <div class="dropzone" data-input="logoInput">
             <input id="logoInput" type="file" name="logo" accept="image/png,image/webp,image/jpeg" />
             <div class="dz-title">Logo / Marca</div>
-            <div class="dz-sub">Arrastra PNG, WEBP o JPG</div>
+            <div class="dz-sub">PNG, WEBP o JPG (hasta 5 MB)</div>
             <div class="dz-file" data-for="logoInput"></div>
           </div>
         </div>
@@ -511,23 +574,22 @@ def build_html(backend_url: str) -> str:
           <div>
             <label>Cantidad de clips</label>
             <select name="clip_count">
-              <option value="1">1 clip</option>
-              <option value="2" selected>2 clips</option>
-              <option value="3">3 clips</option>
+              <option value="1" selected>1 clip</option>
+              <option value="2">2 clips</option>
             </select>
           </div>
           <div>
             <label>Formato</label>
             <select name="aspect">
-              <option value="9:16">9:16 Vertical</option>
-              <option value="16:9">16:9 Horizontal</option>
+              <option value="9:16">9:16 Vertical (720p)</option>
+              <option value="16:9">16:9 Horizontal (720p)</option>
             </select>
           </div>
           <div>
             <label>Fondo</label>
             <select name="bg_mode">
-              <option value="blur">Difuminado</option>
-              <option value="black">Negro puro</option>
+              <option value="black" selected>Negro puro (más ligero)</option>
+              <option value="blur">Difuminado suave</option>
             </select>
           </div>
         </div>
@@ -539,12 +601,12 @@ def build_html(backend_url: str) -> str:
             <input type="number" name="start" value="0" min="0" step="0.5" />
           </div>
           <div>
-            <label>Duración clip (30–40s)</label>
-            <input type="number" name="duration" value="35" min="10" max="40" step="1" />
+            <label>Duración clip (5–20s)</label>
+            <input type="number" name="duration" value="5" min="5" max="20" step="1" />
           </div>
           <div>
             <label>Inicios manuales (opcional)</label>
-            <input type="text" name="starts_csv" placeholder="Ej. 0, 35, 70" />
+            <input type="text" name="starts_csv" placeholder="Ej. 0, 10" />
           </div>
         </div>
 
@@ -563,8 +625,8 @@ def build_html(backend_url: str) -> str:
           <div>
             <label>Tamaño del logo</label>
             <div class="range-wrap">
-              <input id="logoSize" type="range" name="logo_size" min="180" max="640" step="10" value="420" />
-              <span id="logoSizeVal" class="range-val">420 px</span>
+              <input id="logoSize" type="range" name="logo_size" min="160" max="540" step="10" value="320" />
+              <span id="logoSizeVal" class="range-val">320 px</span>
             </div>
           </div>
           <div>
@@ -657,9 +719,16 @@ def build_html(backend_url: str) -> str:
 
     form.addEventListener("submit", async (e) => {{
       e.preventDefault();
+      const videoFile = document.getElementById("videoInput").files?.[0];
+      if (videoFile && videoFile.size > 60 * 1024 * 1024) {{
+        statusEl.classList.add("error");
+        statusEl.textContent = "Error: El video supera los 60 MB permitidos en modo Render.";
+        return;
+      }}
+
       btn.disabled = true;
       statusEl.classList.remove("error");
-      statusEl.textContent = "Renderizando clips con FFmpeg...";
+      statusEl.textContent = "Renderizando clip con FFmpeg (720p)...";
 
       try {{
         const res = await fetch(`${{apiBase}}/api/clips`, {{ method: "POST", body: new FormData(form) }});
@@ -721,6 +790,11 @@ def index():
     return build_html(PUBLIC_BACKEND_URL)
 
 
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
 @app.get("/api/files/{job_id}/{filename}")
 def get_file(job_id: str, filename: str):
     if not re.fullmatch(r"[a-f0-9]{10}", job_id) or not re.fullmatch(r"[\w.-]+", filename):
@@ -736,35 +810,48 @@ def get_file(job_id: str, filename: str):
 async def make_clips(
     video: UploadFile = File(...),
     logo: UploadFile | None = File(default=None),
-    clip_count: int = Form(2),
+    clip_count: int = Form(1),
     start: float = Form(0.0),
-    duration: float = Form(35.0),
+    duration: float = Form(5.0),
     starts_csv: str = Form(""),
     aspect: str = Form("9:16"),
-    bg_mode: str = Form("blur"),
+    bg_mode: str = Form("black"),
     logo_pos: str = Form("top_right"),
-    logo_size: int = Form(420),
+    logo_size: int = Form(320),
     title: str = Form(""),
 ):
-    count = max(1, min(3, int(clip_count)))
-    dur = max(10.0, min(40.0, float(duration)))
-    logo_w = max(120, min(900, int(logo_size)))
+    cleanup_old_jobs()
+
+    count = max(1, min(2, int(clip_count)))
+    dur = max(MIN_CLIP_SECONDS, min(MAX_CLIP_SECONDS, float(duration)))
+    logo_w = max(120, min(640, int(logo_size)))
 
     job_id = uuid.uuid4().hex[:10]
     job_dir = OUT_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    ext = Path(video.filename or "input.mp4").suffix or ".mp4"
+    ext = Path(video.filename or "input.mp4").suffix.lower() or ".mp4"
+    if ext not in {".mp4", ".mkv", ".mov", ".webm"}:
+        ext = ".mp4"
     in_path = job_dir / f"in{ext}"
-    in_path.write_bytes(await video.read())
+    save_upload_streaming(video, in_path, MAX_VIDEO_BYTES, "El video")
 
     logo_path: Path | None = None
     if logo and logo.filename:
-        lext = Path(logo.filename).suffix or ".png"
+        lext = Path(logo.filename).suffix.lower() or ".png"
+        if lext not in {".png", ".webp", ".jpg", ".jpeg"}:
+            lext = ".png"
         logo_path = job_dir / f"logo{lext}"
-        logo_path.write_bytes(await logo.read())
+        save_upload_streaming(logo, logo_path, MAX_LOGO_BYTES, "El logo")
 
     total_dur = probe_duration_seconds(in_path)
+    if total_dur is not None and total_dur > 25.0:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=400,
+            detail="En modo Render solo se aceptan videos de hasta ~20–25 segundos.",
+        )
+
     starts = parse_starts(start, dur, count, starts_csv, total_dur)
     src_size = probe_media_size(in_path)
     has_audio = has_audio_stream(in_path)
@@ -772,36 +859,40 @@ async def make_clips(
 
     clips_meta = []
     out_files = []
-    for idx, st in enumerate(starts, start=1):
-        fname = f"illimani_clip_{idx}.mp4"
-        out_path = job_dir / fname
-        render_single_clip(
-            in_path=in_path,
-            logo_path=logo_path,
-            out_path=out_path,
-            start=st,
-            duration=dur,
-            aspect=aspect,
-            bg_mode=bg_mode,
-            logo_pos=logo_pos,
-            logo_w=logo_w,
-            title=title,
-            src_size=src_size,
-            has_audio=has_audio,
-            font_path=font_path,
-        )
-        out_files.append(out_path)
-        clips_meta.append(
-            {
-                "label": f"Clip {idx} ({st:.0f}s)",
-                "filename": fname,
-                "url": f"/api/files/{job_id}/{fname}",
-            }
-        )
-
-    in_path.unlink(missing_ok=True)
-    if logo_path:
-        logo_path.unlink(missing_ok=True)
+    try:
+        for idx, st in enumerate(starts, start=1):
+            fname = f"illimani_clip_{idx}.mp4"
+            out_path = job_dir / fname
+            render_single_clip(
+                in_path=in_path,
+                logo_path=logo_path,
+                out_path=out_path,
+                start=st,
+                duration=dur,
+                aspect=aspect,
+                bg_mode=bg_mode,
+                logo_pos=logo_pos,
+                logo_w=logo_w,
+                title=title,
+                src_size=src_size,
+                has_audio=has_audio,
+                font_path=font_path,
+            )
+            out_files.append(out_path)
+            clips_meta.append(
+                {
+                    "label": f"Clip {idx} ({st:.0f}s)",
+                    "filename": fname,
+                    "url": f"/api/files/{job_id}/{fname}",
+                }
+            )
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    finally:
+        in_path.unlink(missing_ok=True)
+        if logo_path:
+            logo_path.unlink(missing_ok=True)
 
     zip_url = None
     if len(out_files) > 1:
