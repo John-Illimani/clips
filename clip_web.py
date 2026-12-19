@@ -355,7 +355,7 @@ def build_html(backend_url: str) -> str:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="backend-url" content="{backend_url}" />
-  <title>Illimani Clips Studio · Modo Render (5–20s)</title>
+  <title>Illimani Clips Studio · (5–20s)</title>
   <style>
     :root {{
       --bg: #060811;
@@ -548,7 +548,7 @@ def build_html(backend_url: str) -> str:
     <div class="topbar">
       <div class="brand">
         <h1>Illimani Clips Studio</h1>
-        <p>Modo Render: videos de ~20s (máx. 60 MB) · clips de 5–20s en 720p</p>
+        <p>Videos de ~20s (máx. 60 MB) · clips de 5 segundos en 720p</p>
       </div>
     </div>
 
@@ -604,10 +604,7 @@ def build_html(backend_url: str) -> str:
             <label>Duración clip (5–20s)</label>
             <input type="number" name="duration" value="5" min="5" max="20" step="1" />
           </div>
-          <div>
-            <label>Inicios manuales (opcional)</label>
-            <input type="text" name="starts_csv" placeholder="Ej. 0, 10" />
-          </div>
+         
         </div>
 
         <div class="row-3">
@@ -722,7 +719,7 @@ def build_html(backend_url: str) -> str:
       const videoFile = document.getElementById("videoInput").files?.[0];
       if (videoFile && videoFile.size > 60 * 1024 * 1024) {{
         statusEl.classList.add("error");
-        statusEl.textContent = "Error: El video supera los 60 MB permitidos en modo Render.";
+        statusEl.textContent = "Error: El video supera los 60 MB permitidos.";
         return;
       }}
 
@@ -849,7 +846,7 @@ async def make_clips(
         shutil.rmtree(job_dir, ignore_errors=True)
         raise HTTPException(
             status_code=400,
-            detail="En modo Render solo se aceptan videos de hasta ~20–25 segundos.",
+            detail="solo se aceptan videos de hasta ~20–25 segundos.",
         )
 
     starts = parse_starts(start, dur, count, starts_csv, total_dur)
