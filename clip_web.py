@@ -365,6 +365,9 @@ def build_html(backend_url: str) -> str:
       --border-glow: rgba(34, 211, 238, 0.55);
       --text: #f8fafc;
       --muted: #94a3b8;
+      --cyan: #22d3ee;
+      --violet: #a855f7;
+      --pink: #f43f5e;
       --accent-a: #22d3ee;
       --accent-b: #8b5cf6;
       --accent-c: #ec4899;
@@ -390,9 +393,49 @@ def build_html(backend_url: str) -> str:
       gap: 14px;
       flex-wrap: wrap;
       margin-bottom: 20px;
+      padding: 16px 22px;
+      border-radius: 18px;
+      background: var(--panel);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35);
     }}
-    .brand h1 {{ margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }}
-    .brand p {{ margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }}
+    .brand-title {{
+      margin: 0;
+      font-size: clamp(1.35rem, 2.6vw, 1.9rem);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      background: linear-gradient(90deg, var(--cyan), var(--violet), var(--pink));
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }}
+    .brand-sub {{ margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }}
+    .vibe-badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: #fff;
+      background: linear-gradient(120deg, rgba(34, 211, 238, 0.22), rgba(168, 85, 247, 0.28), rgba(244, 63, 94, 0.24));
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      box-shadow: 0 0 24px rgba(168, 85, 247, 0.25);
+    }}
+    .pulse-dot {{
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--cyan);
+      box-shadow: 0 0 10px var(--cyan);
+      animation: pulse 1.6s ease-in-out infinite;
+    }}
+    @keyframes pulse {{
+      0%, 100% {{ transform: scale(1); opacity: 1; }}
+      50% {{ transform: scale(1.35); opacity: 0.65; }}
+    }}
     .workspace {{
       display: grid;
       grid-template-columns: minmax(0, 1fr);
@@ -545,12 +588,16 @@ def build_html(backend_url: str) -> str:
 </head>
 <body>
   <div class="shell">
-    <div class="topbar">
-      <div class="brand">
-        <h1>Illimani Clips Studio</h1>
-        <p>Videos de ~20s (máx. 60 MB) · clips de 5 segundos en 720p</p>
+    <header class="topbar">
+      <div>
+        <h1 class="brand-title">Illimani Clips Studio</h1>
+        <p class="brand-sub">Creado por John Limber Illimani Choqueta · (solo videos de 20 segundos o menos)</p>
       </div>
-    </div>
+      <div class="vibe-badge">
+        <span class="pulse-dot"></span>
+        <span>Hecho con Vibe Coding</span>
+      </div>
+    </header>
 
     <div id="workspace" class="workspace">
       <form id="f" class="card">
@@ -604,7 +651,6 @@ def build_html(backend_url: str) -> str:
             <label>Duración clip (5–20s)</label>
             <input type="number" name="duration" value="5" min="5" max="20" step="1" />
           </div>
-         
         </div>
 
         <div class="row-3">
